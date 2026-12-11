@@ -9,6 +9,7 @@ Provides functions for:
 - Checking Terraform installation
 """
 
+import getpass
 import os
 import shutil
 import subprocess
@@ -54,6 +55,25 @@ def _try_confluent_login(username: str, password: str) -> bool:
         return False
 
 
+SSO_NOTE = "If you use single sign-on (SSO) to log into Confluent Cloud, log into the Confluent CLI first."
+
+
+def _sso_login() -> bool:
+    """Interactive Confluent CLI login for single sign-on accounts.
+
+    `--no-browser` prints a URL to open on any machine and prompts for the code
+    it returns, so it also works on a headless VM. `--save` stores the SSO refresh
+    token so later runs re-authenticate without asking again. Output is not
+    captured: the CLI needs the terminal to show the URL and read the code.
+    """
+    try:
+        subprocess.run(["confluent", "login", "--no-browser", "--save"])
+    except FileNotFoundError:
+        print("  The Confluent CLI is not installed.")
+        return False
+    return check_confluent_login()
+
+
 def _prompt_and_save_login(creds_file, creds: dict) -> bool:
     """Prompt for Confluent Cloud login once and persist it for future auto-login.
 
@@ -62,12 +82,17 @@ def _prompt_and_save_login(creds_file, creds: dict) -> bool:
     (callers decide whether that is fatal).
     """
     print("\nConfluent Cloud login (saved to credentials.env so you're not asked again):")
+    print(f"  {SSO_NOTE}")
     creds_file = Path(creds_file)
     creds_file.touch(exist_ok=True)  # set_key needs the file to exist
     for attempt in range(3):
-        username = input("  Email (press Enter to skip): ").strip()
+        username = input("  Email (press Enter if you use SSO or want to skip): ").strip()
         if not username:
-            print("  Skipped. Run `confluent login` manually if your session expires.")
+            if check_confluent_login():
+                return True
+            if input("  Log in with single sign-on now? (y/n) [y]: ").strip().lower() in ("", "y", "yes"):
+                return _sso_login()
+            print("  Skipped. Run `confluent login --no-browser` manually if you need a CLI session.")
             return False
         password = prompt_secret("  Password: ")
 
@@ -84,7 +109,7 @@ def _prompt_and_save_login(creds_file, creds: dict) -> bool:
             print(f"  Login failed. {remaining} attempt{'s' if remaining > 1 else ''} remaining.")
         else:
             print("  Login failed. Run `confluent login` manually.")
-            print("  (SSO accounts cannot auto-login — use `confluent login --no-browser`.)")
+            print("  (SSO accounts: run `confluent login --no-browser`.)")
     return False
 
 
@@ -128,9 +153,29 @@ def ensure_confluent_login(creds: dict | None = None, creds_file=None, interacti
         return _prompt_and_save_login(creds_file, creds)
 
     print("Error: Not logged into Confluent Cloud.")
-    print("Run: confluent login --save")
+    print("Run: confluent login --save   (SSO: confluent login --no-browser --save)")
     print(f"(Or set {USERNAME_KEY} and {PASSWORD_KEY} in credentials.env for auto-login)")
     return False
+
+
+def ensure_saved_confluent_login(creds: dict, creds_file) -> bool:
+    """Make sure credentials.env holds a working Confluent Cloud login, then log in.
+
+    Unlike `ensure_confluent_login`, a live CLI session is not enough: when no
+    email/password is saved yet, prompt for them (verified by a real login before
+    they are written) so later runs, and the CLI's 8-hour token refresh, never
+    need the user again. Mirrors quickstart-streaming-agents' deploy step 0.
+    """
+    username = (creds.get(USERNAME_KEY) or "").strip()
+    password = (creds.get(PASSWORD_KEY) or "").strip()
+    if not (username and password):
+        # A live session (SSO, or a prior `confluent login`) needs no prompt.
+        if check_confluent_login():
+            return True
+        # Skipped or failed three times: fall back to whatever session the CLI
+        # already has rather than asking a second time.
+        return _prompt_and_save_login(creds_file, creds) or check_confluent_login()
+    return ensure_confluent_login(creds, creds_file=creds_file, interactive=True)
 
 
 def check_terraform_installed() -> bool:
@@ -156,10 +201,77 @@ def check_docker_running() -> bool:
         return False
 
 
-def start_docker(timeout: int = 180) -> bool:
-    """Try to start a Docker daemon: Docker Desktop first, then Colima.
+def _docker_socket_permission_denied() -> bool:
+    """True when a Docker daemon is up but this user can't open its socket.
 
-    Returns True once `docker info` succeeds, False if neither runtime is
+    The usual state on a fresh Linux VM: docker-ce is installed and running,
+    but the login user isn't in the `docker` group.
+    """
+    try:
+        result = subprocess.run(["docker", "info"], capture_output=True, text=True, timeout=10)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode != 0 and "permission denied" in result.stderr.lower()
+
+
+def _start_docker_linux() -> bool:
+    """Start the systemd docker service and grant this user its socket.
+
+    Replaces the manual `systemctl enable --now docker` / `usermod -aG docker`
+    / `newgrp docker` steps. `usermod` only takes effect at the next login, so
+    an ACL on the socket gives this already-running process (and the
+    Terraform/docker children it spawns) access right away.
+    """
+    if shutil.which("systemctl") is None:
+        return False
+    sudo = [] if os.geteuid() == 0 else ["sudo"]
+    if not check_docker_running() and not _docker_socket_permission_denied():
+        unit = subprocess.run(["systemctl", "cat", "docker.service"], capture_output=True, text=True)
+        if unit.returncode != 0:
+            return False
+        print("  Starting the docker service (sudo may ask for your password)...")
+        subprocess.run([*sudo, "systemctl", "enable", "--now", "docker"])
+    if _docker_socket_permission_denied():
+        user = getpass.getuser()
+        socket = os.environ.get("DOCKER_HOST", "unix:///var/run/docker.sock").removeprefix("unix://")
+        print(f"  Giving {user} access to the docker socket...")
+        subprocess.run([*sudo, "usermod", "-aG", "docker", user])
+        subprocess.run([*sudo, "setfacl", "-m", f"u:{user}:rw", socket])
+    return check_docker_running()
+
+
+RHEL_DOCKER_INSTALL = (
+    "sudo dnf -y install dnf-plugins-core"
+    " && sudo dnf config-manager --add-repo https://download.docker.com/linux/rhel/docker-ce.repo"
+    " && sudo dnf -y install docker-ce docker-ce-cli containerd.io docker-buildx-plugin"
+)
+LINUX_DOCKER_ENABLE = "sudo systemctl enable --now docker && sudo usermod -aG docker $USER && newgrp docker"
+
+
+def docker_installed() -> bool:
+    return shutil.which("docker") is not None
+
+
+def docker_start_hint() -> str:
+    """The one-paste fix to print when Docker is missing or its daemon can't be reached."""
+    if sys.platform.startswith("linux"):
+        if docker_installed():
+            return f"Run:\n  {LINUX_DOCKER_ENABLE}\nthen verify with: docker info"
+        install = RHEL_DOCKER_INSTALL if shutil.which("dnf") else "curl -fsSL https://get.docker.com | sudo sh"
+        return f"Install and start it with:\n  {install} && {LINUX_DOCKER_ENABLE}\nthen verify with: docker info"
+    if not docker_installed():
+        return (
+            "Install Docker Desktop (https://docs.docker.com/desktop/) or run:\n"
+            "  brew install colima docker && colima start\n"
+            "then verify with: docker info"
+        )
+    return "Start Docker Desktop or run `colima start`, then verify with: docker info"
+
+
+def start_docker(timeout: int = 180) -> bool:
+    """Try to start a Docker daemon: Docker Desktop, the Linux systemd service, then Colima.
+
+    Returns True once `docker info` succeeds, False if no runtime is
     installed or the daemon is not up within `timeout` seconds.
     """
     if shutil.which("docker") is None:
@@ -172,6 +284,8 @@ def start_docker(timeout: int = 180) -> bool:
             if check_docker_running():
                 return True
             time.sleep(3)
+    if sys.platform.startswith("linux") and _start_docker_linux():
+        return True
     if shutil.which("colima"):
         print("  Starting Colima...")
         try:
