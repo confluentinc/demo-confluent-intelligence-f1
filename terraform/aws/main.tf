@@ -232,10 +232,14 @@ resource "confluent_connector" "postgres_cdc" {
     "database.port"            = tostring(var.shared_postgres_port)
     "database.user"            = var.shared_postgres_user
     "database.dbname"          = var.shared_postgres_dbname
-    "topic.prefix"             = "f1demo"
-    "table.include.list"       = var.table_include_list
-    "output.data.format"       = "JSON"
-    "tasks.max"                = "1"
+    # The shared host is reachable from the internet (allowlisted to Confluent's
+    # egress ranges) and only accepts TLS. "require" encrypts the session; the
+    # server certificate is self-signed so it is not verified.
+    "database.sslmode"   = var.postgres_sslmode
+    "topic.prefix"       = "f1demo"
+    "table.include.list" = var.table_include_list
+    "output.data.format" = "JSON"
+    "tasks.max"          = "1"
     # Per-attendee slot + publication so many connectors share one Postgres.
     # Postgres slot/publication names only allow [a-z0-9_], so lowercase the prefix.
     "slot.name"                   = "f1_cdc_${lower(var.prefix)}"

@@ -149,6 +149,17 @@ variable "shared_postgres_password" {
   sensitive   = true
 }
 
+variable "postgres_sslmode" {
+  description = "database.sslmode for the Postgres CDC connector. The shared host only accepts TLS (self-signed certificate), so use require; verify-ca/verify-full need a real certificate and database.sslrootcert."
+  type        = string
+  default     = "require"
+
+  validation {
+    condition     = contains(["require", "verify-ca", "verify-full"], var.postgres_sslmode)
+    error_message = "postgres_sslmode must be require, verify-ca or verify-full: the shared host rejects plaintext."
+  }
+}
+
 variable "shared_ecr_image_uri" {
   description = "Race-simulator image URI from terraform/aws-shared"
   type        = string

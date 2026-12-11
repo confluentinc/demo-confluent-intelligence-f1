@@ -18,7 +18,7 @@ terraform -chdir=terraform/aws-shared plan \
 terraform -chdir=terraform/aws-shared show /tmp/f1-postgres-password-migration.tfplan
 ```
 
-The plan must show creation of `module.postgres.random_password.postgres` and replacement of `module.postgres.aws_instance.postgres`. Review the security-group change as well: SSH ingress is removed unless `ssh_ingress_cidr` contains an explicitly approved operator CIDR. The managed CDC connector still reaches port 5432 through the existing public ingress rule.
+The plan must show creation of `module.postgres.random_password.postgres` and replacement of `module.postgres.aws_instance.postgres`. Review the security-group change as well: SSH ingress is removed unless `ssh_ingress_cidr` contains an explicitly approved operator CIDR. Port 5432 is open only to Confluent's managed-connector egress ranges (see "Network exposure and TLS" below), so the managed CDC connector still reaches it.
 
 After approval, apply only the saved targeted plan with `terraform -chdir=terraform/aws-shared apply /tmp/f1-postgres-password-migration.tfplan`.
 
@@ -34,3 +34,17 @@ configuration through a redacting tool, and confirm every connector reaches
 `RUNNING` before ending the maintenance window.
 
 The generated password lives in Terraform state and in EC2 user data, which is available to principals allowed to call `ec2:DescribeInstanceAttribute` and to processes on the instance through IMDS. Store state in an access-controlled backend, restrict those IAM permissions, and do not commit the state backup or saved plan; both contain secrets.
+
+## Network exposure and TLS
+
+The managed CDC connector runs in Confluent's network, so the shared host must be reachable over its public address. It is not open to the internet:
+
+- **Allowlist.** The security group admits 5432 only from Confluent's connector egress IP ranges for the AWS region (`confluent_egress_region`, default `region`), plus any `postgres_extra_ingress_cidrs`. `scripts/confluent_egress_ips.py` fetches them from the Confluent Cloud Networking API (`GET /networking/v1/ip-addresses`, `services=CONNECT`, `address_type=EGRESS`) as a Terraform `external` data source on every plan/apply, using `TF_VAR_confluent_cloud_api_key`/`_secret` from the environment. It fails the run on an API error, an empty result or a `/0` range rather than opening the host. Re-running `terraform apply` picks up range changes. The security group allows 60 inbound rules, so a region with many ranges needs a quota increase (a precondition says so).
+- **TLS only.** `user_data.sh` generates a self-signed certificate and a `pg_hba.conf` that accepts only `hostssl` connections from the network. The connector sets `database.sslmode=require` (`postgres_sslmode` in `terraform/aws`). A self-signed certificate gives encryption, not server identity; for `verify-ca`/`verify-full` supply a real certificate and the connector's `database.sslrootcert`.
+- **IMDSv2 only**, since user data holds the database password.
+
+Changing `user_data.sh` does not reconfigure a running host (cloud-init does not rerun), so an existing deployment needs the same explicit instance replacement described above to pick up TLS and the new rules. The attendee connectors then need `database.sslmode` applied the same way as the password migration (targeted plan on `confluent_connector.postgres_cdc`).
+
+## Scheduled teardown
+
+`postgres_teardown_after_hours` (default 72, 0 disables) creates a one-time EventBridge Scheduler job that terminates the Postgres instance that many hours after it is created. The clock is pinned by a `time_static` resource tied to the instance id, so later applies do not extend it and a replaced instance gets a fresh deadline. Termination happens outside Terraform: the instance then shows as missing and the next apply recreates it. Raise the value (and re-plan) before a long-running event; `terraform destroy` still removes everything else, including the schedule and its IAM role.
