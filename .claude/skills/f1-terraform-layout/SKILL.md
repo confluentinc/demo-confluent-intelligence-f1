@@ -27,6 +27,11 @@ subnets, internet gateway, no NAT; CIDR `simulator_vpc_cidr`, default `10.42.0.0
 The `vpc_id`/`subnet_ids` output names are unchanged, so the `shared_*` contract and
 wsa need no changes. The Postgres host is not in that VPC (it still lands in the
 default VPC); the simulator never connects to it, only the Confluent CDC connector does.
+The Postgres security group is not open to the world: it allows 5432 only from Confluent's
+managed-connector egress ranges (fetched by `aws-shared/scripts/confluent_egress_ips.py` via a
+`data "external"`), requires TLS (`pg_hba` `hostssl`, connector `database.sslmode=require`), and
+a scheduled EventBridge job terminates the host after `postgres_teardown_after_hours`
+(default 72). See `aws-shared/POSTGRES-PASSWORD-MIGRATION.md`.
 
 **Naming:** per-attendee CC resources use `RIVER-RACING-${prefix}` (e.g.
 `RIVER-RACING-f1wp001-ENV`); ECS resources use the lowercased

@@ -60,6 +60,24 @@ variable "ssh_ingress_cidr" {
   }
 }
 
+variable "confluent_egress_region" {
+  description = "Region whose Confluent Cloud managed-connector egress IP ranges are allowed to reach Postgres. Leave empty to use the AWS region above, which is where the workshop's Confluent clusters are created."
+  type        = string
+  default     = ""
+}
+
+variable "postgres_extra_ingress_cidrs" {
+  description = "Additional CIDR blocks allowed to reach Postgres on 5432 (e.g. an organizer's /32 for debugging). The Confluent connector egress ranges are added automatically. Entries must not be a /0."
+  type        = list(string)
+  default     = []
+}
+
+variable "postgres_teardown_after_hours" {
+  description = "Terminate the shared Postgres host this many hours after it is created, via a one-time EventBridge Scheduler job. Size it to cover workshop prep, the event and any rehearsal; 0 disables it. Terraform will show the instance as missing afterwards."
+  type        = number
+  default     = 72
+}
+
 # --- Injected by wsa on every shared-infra apply (see workshop-setup-accelerator
 # injectSharedInfraVars). Declared so Terraform accepts the -var flags; this
 # workshop does not implement CloudWatch monitoring, so alert_email is unused. ---
